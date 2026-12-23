@@ -1,13 +1,26 @@
 ---
 type: agent-guide
-description: Rules for agents working in iot-esphome, the repo of per-device ESPHome configurations built in CI.
+description: Rules for agents working in iot-esphome, the repo of per-device ESPHome configurations, and how to check a device.
 tags: [agent-guidance, esphome, iot]
 ---
 
 # AGENTS.md — iot-esphome
 
-ESPHome configurations for the household's devices, one `*.yaml` per device, compiled in CI by
-`.github/workflows/build.yaml`.
+ESPHome configurations for the household's devices, one `*.yaml` per device.
+
+## Checks
+
+CI compiles only the devices in the `matrix` of `.github/workflows/build.yaml`. For any other device a
+green CI says nothing. Check the device you changed:
+
+```bash
+esphome config <device>.yaml >/dev/null
+```
+
+- **Keep the redirect.** Without it the command prints every secret in clear text. Errors still appear,
+  and the exit code is then 2.
+- It needs a `secrets.yaml`, which git ignores, with every name the device uses. For
+  `interactive-map.yaml` the placeholders that `build.yaml` writes are enough.
 
 ## Design history
 
