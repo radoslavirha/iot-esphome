@@ -1,0 +1,28 @@
+# Blink test for a Wemos D1 mini: proves that the board, the USB cable and flashing work.
+# No Wi-Fi, so it needs no secrets.yaml and can only be flashed over USB.
+
+esphome:
+  name: blink
+  friendly_name: Blink Test
+  min_version: 2025.9.0
+
+esp8266:
+  board: d1_mini
+
+logger:
+
+output:
+  - platform: gpio
+    id: onboard_led
+    pin:
+      number: GPIO2 # D4, the onboard LED
+      inverted: true # the LED is on when the pin is low
+
+interval:
+  - interval: 2s
+    then:
+      - output.turn_on: onboard_led
+      - logger.log: "LED on"
+      - delay: 1s
+      - output.turn_off: onboard_led
+      - logger.log: "LED off"
