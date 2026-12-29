@@ -28,7 +28,9 @@ esphome:
 logger:
   level: DEBUG
 
+# Wireless logs. Nothing stays connected to the API, so don't reboot when no client is there.
 api:
+  reboot_timeout: 0s
 
 # Allow Over-The-Air updates
 ota:
