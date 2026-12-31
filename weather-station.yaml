@@ -1,0 +1,208 @@
+# Weather station on a Wemos D1 mini in a triple base, with an OLED shield on top.
+# On I2C: a BMP280 in the box, and an SHT40 outdoors. The station also runs without either of them.
+#
+# Every minute it sends one retained JSON object with all values to iot/weather-station/state:
+#   {"online":1,"outdoor":1,"temperature":-3.4,"humidity":81.5,"box":1,"pressure":987.6,"box_temperature":4.2,"rssi":-67}
+#   online     alone and 0 when the station is gone: the broker then sends it
+#   outdoor    1 when the SHT40 answers. Without it, temperature (°C) and humidity (%) are left out
+#   box        1 when the BMP280 answers. Without it, pressure (hPa) and box_temperature (°C) are left out
+#   pressure   as measured, not reduced to sea level
+#   rssi       Wi-Fi signal in dBm
+
+substitutions:
+  # The I2C addresses that respond are printed in the log at boot ("Found device at address ...").
+  bmp280_address: "0x76" # some boards use 0x77
+  sht40_address: "0x44"
+  oled_address: "0x3C" # 0x3D when the solder jumper on the shield is changed
+  state_topic: iot/weather-station/state
+
+esphome:
+  name: weather-station
+  friendly_name: Weather Station
+  min_version: 2025.9.0
+
+esp8266:
+  board: d1_mini
+
+wifi:
+  ssid: !secret WEATHER_STATION_WIFI_SSID
+  password: !secret WEATHER_STATION_WIFI_PASSWORD
+
+logger:
+
+# Wireless logs. Nothing stays connected to the API, so don't reboot when no client is there.
+api:
+  reboot_timeout: 0s
+
+# Wireless install
+ota:
+  - platform: esphome
+
+mqtt:
+  id: mqtt_client
+  broker: mqtt.server1.homelab.irha.cz
+  port: 1883 # not TLS: on an ESP8266 it would need a new fingerprint after every certificate renewal
+  username: weather-station
+  password: !secret WEATHER_STATION_MQTT_PASSWORD
+  # The broker allows this user the state topic only, so everything ESPHome sends by itself is off.
+  discovery: false
+  discover_ip: false
+  topic_prefix: null
+  birth_message:
+  will_message:
+    topic: ${state_topic}
+    payload: '{"online":0}'
+    qos: 1
+    retain: true
+  shutdown_message:
+    topic: ${state_topic}
+    payload: '{"online":0}'
+    qos: 1
+    retain: true
+  reboot_timeout: 0s # the display keeps working while the broker is away
+  on_connect:
+    - script.execute: publish_soon
+
+script:
+  # Replaces the "online":0 of the last disconnect. The delay gives the sensors time for a first reading.
+  - id: publish_soon
+    mode: restart
+    then:
+      - delay: 12s
+      - script.execute: publish_state
+
+  - id: publish_state
+    then:
+      - if:
+          condition:
+            mqtt.connected:
+          then:
+            - mqtt.publish:
+                topic: ${state_topic}
+                qos: 1
+                retain: true
+                payload: !lambda |-
+                  std::string json = R"({"online":1)";
+                  auto add = [&json](const char *format, float value) {
+                    char part[40];
+                    snprintf(part, sizeof(part), format, value);
+                    json += part;
+                  };
+                  if (!std::isnan(id(outdoor_temperature).state) &&
+                      !std::isnan(id(outdoor_humidity).state)) {
+                    json += R"(,"outdoor":1)";
+                    add(R"(,"temperature":%.1f)", id(outdoor_temperature).state);
+                    add(R"(,"humidity":%.1f)", id(outdoor_humidity).state);
+                  } else {
+                    json += R"(,"outdoor":0)";
+                  }
+                  if (!std::isnan(id(box_temperature).state) && !std::isnan(id(pressure).state)) {
+                    json += R"(,"box":1)";
+                    add(R"(,"pressure":%.1f)", id(pressure).state);
+                    add(R"(,"box_temperature":%.1f)", id(box_temperature).state);
+                  } else {
+                    json += R"(,"box":0)";
+                  }
+                  if (!std::isnan(id(rssi).state)) {
+                    add(R"(,"rssi":%.0f)", id(rssi).state);
+                  }
+                  json += "}";
+                  return json;
+
+interval:
+  - interval: 60s
+    startup_delay: 60s
+    then:
+      - script.execute: publish_state
+
+i2c:
+  sda: GPIO4 # D2
+  scl: GPIO5 # D1
+  # Slower than it could be: the SHT40 hangs on a 1 m cable
+  frequency: 100kHz
+  scan: true
+
+sensor:
+  # A sensor that stops answering keeps its last value. The timeout turns that into "no value".
+  - platform: sht4x
+    address: ${sht40_address}
+    update_interval: 10s
+    temperature:
+      id: outdoor_temperature
+      name: "Outdoor Temperature"
+      filters:
+        - timeout: 60s
+    humidity:
+      id: outdoor_humidity
+      name: "Outdoor Humidity"
+      filters:
+        - clamp:
+            min_value: 0
+            max_value: 100
+        - timeout: 60s
+
+  - platform: bmp280_i2c
+    address: ${bmp280_address}
+    update_interval: 10s
+    temperature:
+      id: box_temperature
+      name: "Box Temperature"
+      oversampling: 2x
+      filters:
+        - timeout: 60s
+    pressure:
+      id: pressure
+      name: "Pressure"
+      oversampling: 16x
+      filters:
+        - timeout: 60s
+    iir_filter: 4x
+
+  - platform: wifi_signal
+    id: rssi
+    name: "Wi-Fi Signal"
+    update_interval: 30s
+
+font:
+  - file: "gfonts://Roboto"
+    id: font_large
+    size: 20
+    glyphs: "0123456789.-°"
+  - file: "gfonts://Roboto"
+    id: font_small
+    size: 12
+
+display:
+  - platform: ssd1306_i2c
+    model: "SSD1306 64x48"
+    address: ${oled_address}
+    update_interval: 1s
+    # Top: outdoor temperature, or the one in the box while there is no outdoor sensor.
+    # Middle: outdoor humidity, or the word "box". Bottom: pressure, in turns with a connection problem.
+    lambda: |-
+      const int center = it.get_width() / 2;
+      const bool outdoor = !std::isnan(id(outdoor_temperature).state) && !std::isnan(id(outdoor_humidity).state);
+      const float temperature = outdoor ? id(outdoor_temperature).state : id(box_temperature).state;
+
+      if (std::isnan(temperature)) {
+        it.print(center, 4, id(font_small), TextAlign::TOP_CENTER, "no sensor");
+      } else {
+        it.printf(center, -2, id(font_large), TextAlign::TOP_CENTER, "%.1f°", temperature);
+        if (outdoor) {
+          it.printf(center, 20, id(font_small), TextAlign::TOP_CENTER, "%.0f %%", id(outdoor_humidity).state);
+        } else {
+          it.print(center, 20, id(font_small), TextAlign::TOP_CENTER, "box");
+        }
+      }
+
+      const char *problem = nullptr;
+      if (!wifi::global_wifi_component->is_connected()) {
+        problem = "no Wi-Fi";
+      } else if (!id(mqtt_client).is_connected()) {
+        problem = "no MQTT";
+      }
+      if (problem != nullptr && (std::isnan(id(pressure).state) || (millis() / 3000) % 2 == 0)) {
+        it.print(center, 33, id(font_small), TextAlign::TOP_CENTER, problem);
+      } else if (!std::isnan(id(pressure).state)) {
+        it.printf(center, 33, id(font_small), TextAlign::TOP_CENTER, "%.0f hPa", id(pressure).state);
+      }
